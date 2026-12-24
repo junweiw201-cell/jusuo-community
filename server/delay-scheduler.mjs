@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 /**
- * Generic delayed-action scheduler with due-time condition evaluation,
- * read-only dry-run fast-forward, cancel/pause guards, and one-time execution.
+ * Generic delayed-action scheduler with due-time fresh state evaluation,
+ * read-only dry-run fast-forward, failure propagation, duplicate-trigger guard,
+ * cancel/pause guards, and one-time execution.
  * Contains no private data, credentials, or device-specific identifiers.
  */
 
@@ -38,7 +39,7 @@ export function evaluateBranchCondition(expr, stateObj) {
     const matched = op === '==' ? actual === expected : actual !== expected;
     return { matched, reason: `${field}=${actual} ${op} ${expected}` };
   }
-  return { matched: true, reason: `condition preserved: ${clean}` };
+  return { matched: false, reason: `unsupported condition syntax: ${clean}` };
 }
 
 export function createDelayScheduler({ getState, executeAction, canRun, onUpdate }) {
@@ -50,16 +51,48 @@ export function createDelayScheduler({ getState, executeAction, canRun, onUpdate
     if (typeof onUpdate === 'function') onUpdate([...runs], message);
   }
 
-  function dryRun(ruleId, actions = []) {
-    const steps = actions.map((a) => {
-      const check = evaluateBranchCondition(a.branchIf, getState(a.entityId));
+  async function runSingleAction(entry, a) {
+    try {
+      const outcome = await executeAction(a);
+      if (outcome && typeof outcome === 'object' && outcome.ok === false) {
+        entry.status = 'failed';
+        entry.reason = String(outcome.error || 'execution returned failure');
+        emit(`Failed action ${a.label}: ${entry.reason}`);
+        return;
+      }
+      entry.status = 'executed';
+      entry.reason = '';
+      emit(`Executed action ${a.label}`);
+    } catch (error) {
+      entry.status = 'failed';
+      entry.reason = String(error?.message || error || 'execution failed');
+      emit(`Failed action ${a.label}: ${entry.reason}`);
+    }
+  }
+
+  async function dryRun(ruleId, actions = []) {
+    const steps = [];
+    for (const a of actions) {
+      const liveState = await getState(a.entityId);
+      const check = evaluateBranchCondition(a.branchIf, liveState);
       const delay = a.delaySec > 0 ? `[fast-forward ${a.delaySec}s] ` : '';
-      return `${delay}${a.label} (${check.matched ? 'would-run' : 'would-skip: ' + check.reason})`;
-    });
+      steps.push({
+        actionId: a.id,
+        label: a.label,
+        entityId: a.entityId,
+        delaySec: Number(a.delaySec || 0),
+        wouldRun: check.matched,
+        reason: check.reason || 'unconditional',
+        summary: `${delay}${a.label} (${check.matched ? 'would-run' : 'would-skip: ' + check.reason})`,
+      });
+    }
     return { ruleId, readOnly: true, mutatedDevices: false, steps };
   }
 
-  function scheduleRule(ruleId, actions = [], { oneTime = false } = {}) {
+  async function scheduleRule(ruleId, actions = [], { oneTime = false } = {}) {
+    if (!Array.isArray(actions) || actions.length === 0) {
+      return { started: false, scheduled: 0, reason: 'no-actions' };
+    }
     if (!canRun(ruleId)) {
       emit('Rule paused or environment read-only; execution refused');
       return { started: false, scheduled: 0, reason: 'blocked' };
@@ -68,30 +101,26 @@ export function createDelayScheduler({ getState, executeAction, canRun, onUpdate
       emit('One-time task already completed; duplicate execution blocked');
       return { started: false, scheduled: 0, reason: 'already-completed' };
     }
+    if (runs.some((r) => r.ruleId === ruleId && r.status === 'waiting')) {
+      emit('Rule already has a pending delayed action; duplicate trigger rejected');
+      return { started: false, scheduled: 0, reason: 'already-waiting' };
+    }
+
     let scheduled = 0;
     const finalize = () => {
       if (!oneTime) return;
       if (!runs.some((r) => r.ruleId === ruleId && r.status === 'waiting')) {
-        completedOneTime.add(ruleId);
-        emit('One-time task archived after single execution');
+        const hadSuccess = runs.some((r) => r.ruleId === ruleId && r.status === 'executed');
+        if (hadSuccess) {
+          completedOneTime.add(ruleId);
+          emit('One-time task archived after single execution');
+        }
       }
     };
 
     for (const a of actions) {
       const delaySec = a.delaySec > 0 ? Number(a.delaySec) : 0;
       const runId = `drun_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
-      if (delaySec === 0) {
-        const check = evaluateBranchCondition(a.branchIf, getState(a.entityId));
-        if (!check.matched) {
-          runs.unshift({ runId, ruleId, actionId: a.id, label: a.label, entityId: a.entityId, delaySec: 0, status: 'skipped', reason: check.reason });
-          continue;
-        }
-        executeAction(a);
-        runs.unshift({ runId, ruleId, actionId: a.id, label: a.label, entityId: a.entityId, delaySec: 0, status: 'executed' });
-        continue;
-      }
-
-      scheduled++;
       const entry = {
         runId,
         ruleId,
@@ -99,21 +128,61 @@ export function createDelayScheduler({ getState, executeAction, canRun, onUpdate
         label: a.label,
         entityId: a.entityId,
         delaySec,
-        branchIf: a.branchIf,
+        branchIf: a.branchIf || '',
         dueAtMs: Date.now() + delaySec * 1000,
-        status: 'waiting',
+        status: delaySec > 0 ? 'waiting' : 'pending',
+        reason: '',
       };
       runs.unshift(entry);
-      const timer = setTimeout(() => {
+      if (runs.length > 50) runs.pop();
+
+      if (delaySec === 0) {
+        let liveState;
+        try {
+          liveState = await getState(a.entityId);
+        } catch (err) {
+          entry.status = 'failed';
+          entry.reason = String(err?.message || 'failed to read target state');
+          emit(`Failed state read for ${a.label}: ${entry.reason}`);
+          continue;
+        }
+        const check = evaluateBranchCondition(a.branchIf, liveState);
+        if (!check.matched) {
+          entry.status = 'skipped';
+          entry.reason = check.reason;
+          emit(`Skipped ${a.label}: ${check.reason}`);
+          continue;
+        }
+        await runSingleAction(entry, a);
+        continue;
+      }
+
+      scheduled++;
+      const timer = setTimeout(async () => {
         timers.delete(runId);
         if (entry.status !== 'waiting') return;
         if (!canRun(ruleId)) {
           entry.status = 'blocked';
-          entry.reason = 'rule paused or unavailable at due time';
+          entry.reason = 'rule paused or mode changed at due time';
           emit(`Blocked delayed action ${a.label}`);
           return;
         }
-        const check = evaluateBranchCondition(a.branchIf, getState(a.entityId));
+        let liveState;
+        try {
+          liveState = await getState(a.entityId);
+        } catch (err) {
+          entry.status = 'failed';
+          entry.reason = String(err?.message || 'failed to read state at due time');
+          emit(`Failed due-time state read for ${a.label}: ${entry.reason}`);
+          return;
+        }
+        if (!liveState || liveState.online === false) {
+          entry.status = 'failed';
+          entry.reason = 'target device unavailable or offline at due time';
+          emit(`Failed delayed action ${a.label}: ${entry.reason}`);
+          return;
+        }
+        const check = evaluateBranchCondition(a.branchIf, liveState);
         if (!check.matched) {
           entry.status = 'skipped';
           entry.reason = check.reason;
@@ -121,9 +190,7 @@ export function createDelayScheduler({ getState, executeAction, canRun, onUpdate
           finalize();
           return;
         }
-        executeAction(a);
-        entry.status = 'executed';
-        emit(`Executed delayed action ${a.label}`);
+        await runSingleAction(entry, a);
         finalize();
       }, delaySec * 1000);
       timers.set(runId, timer);
