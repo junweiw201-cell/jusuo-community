@@ -101,3 +101,34 @@ test('legacy compat auditor: matches stable IDs only and never auto-binds by dis
   assert.ok(report.issues.some((i) => i.kind === 'name_collision_no_auto_bind'));
   assert.equal(report.manualReviewRequired, true);
 });
+
+test('HTTP routes wire delay scheduler and strict compat audit into live community app', async () => {
+  const { createApp } = await import('../server/app.mjs');
+  const server = createApp({ mode: 'demo' });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const sessRes = await fetch(`${base}/api/session`);
+    const cookie = sessRes.headers.get('set-cookie').split(';')[0];
+    const { csrf } = await sessRes.json();
+    const headers = { 'Content-Type': 'application/json', Cookie: cookie, Origin: base, 'X-CE-CSRF': csrf };
+
+    const dry = await fetch(`${base}/api/v2/rules/dry-run`, { method: 'POST', headers, body: JSON.stringify({ ruleId: 'ce-t1', actions: [{ id: 'a1', label: 'Demo', entityId: 'living-light', action: 'turn_off', delaySec: 1 }] }) }).then((r) => r.json());
+    assert.equal(dry.readOnly, true);
+    assert.equal(dry.mutatedDevices, false);
+
+    const run = await fetch(`${base}/api/v2/rules/run`, { method: 'POST', headers, body: JSON.stringify({ ruleId: 'ce-t2', delaySec: 2 }) }).then((r) => r.json());
+    assert.equal(run.started, true);
+    assert.equal(run.scheduled, 1);
+
+    const cancel = await fetch(`${base}/api/v2/rules/cancel`, { method: 'POST', headers, body: JSON.stringify({ ruleId: 'ce-t2' }) }).then((r) => r.json());
+    assert.equal(cancel.cancelled, 1);
+
+    const audit = await fetch(`${base}/api/v2/compat/audit`, { method: 'POST', headers, body: JSON.stringify({}) }).then((r) => r.json());
+    assert.equal(audit.autoBindByNameDisabled, true);
+    assert.ok(audit.issues.some((i) => i.kind === 'name_collision_no_auto_bind'));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

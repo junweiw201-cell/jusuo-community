@@ -5,6 +5,8 @@ import { resolve, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { createDemoAdapter, createHAAdapter, validateMap, UserError } from './adapters.mjs';
+import { createDelayScheduler } from './delay-scheduler.mjs';
+import { auditLegacyPlanReferences } from './legacy-compat.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const COOKIE = 'jusuo_ce_session';
@@ -39,6 +41,27 @@ export async function readConfig(env = process.env) {
 export function createApp({ mode = 'demo', password = '', publicOrigin = null, adapter = createDemoAdapter(), now = Date.now } = {}) {
   const sessions = new Map(), attempts = new Map(), inflight = new Map(), outcomes = new Map();
   const salt = randomBytes(16), passwordHash = password ? scryptSync(password, salt, 32) : null;
+  let lastSnapshot = { devices: [] };
+  const scheduler = createDelayScheduler({
+    getState: (entityId) => lastSnapshot.devices.find((d) => d.device_key === entityId),
+    executeAction: async (spec) => {
+      if (mode !== 'demo') return;
+      try {
+        await adapter.control(spec.entityId, { action: spec.action });
+        lastSnapshot = await adapter.snapshot();
+      } catch { /* ignore unavailable fictional device */ }
+    },
+    canRun: () => mode === 'demo',
+  });
+  const demoCompatSample = {
+    regions: [{ id: 'fictional-living', name: '模拟客厅' }, { id: 'legacy-attic', name: '旧阁楼' }],
+    cards: [
+      { id: 'living-light', entityId: 'living-light', name: '客厅灯' },
+      { id: 'legacy-collision', entityId: 'legacy-renamed-light', name: '客厅灯' },
+    ],
+    pins: [{ cardId: 'living-light' }, { cardId: 'missing-pin' }],
+    furnitureCount: 2,
+  };
   function cleanup() {
     for (const [key, s] of sessions) if (s.expires <= now()) sessions.delete(key);
     for (const [key, s] of attempts) if (s.until <= now()) attempts.delete(key);
@@ -97,7 +120,61 @@ export function createApp({ mode = 'demo', password = '', publicOrigin = null, a
         if (url.pathname === '/api/logout' && req.method === 'POST') {
           sessions.delete(s.id); res.setHeader('Set-Cookie',`${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${publicOrigin ? '; Secure' : ''}`); return json(res,200,{ ok:true });
         }
-        if (url.pathname === '/api/home' && req.method === 'GET') return json(res,200,{ mode, ...(await adapter.snapshot()) });
+        if (url.pathname === '/api/home' && req.method === 'GET') {
+          const snap = await adapter.snapshot(); lastSnapshot = snap;
+          return json(res,200,{ mode, ...snap });
+        }
+        if (url.pathname === '/api/v2/status' && req.method === 'GET') {
+          return json(res,200,{ mode, delayRuns: scheduler.runs.slice(0, 12), waitingCount: scheduler.runs.filter(r => r.status === 'waiting').length });
+        }
+        if (url.pathname === '/api/v2/rules/dry-run' && req.method === 'POST') {
+          lastSnapshot = await adapter.snapshot();
+          const input = await body(req);
+          const actions = Array.isArray(input.actions) ? input.actions.slice(0, 5) : [];
+          return json(res,200, scheduler.dryRun(String(input.ruleId || 'demo-scene'), actions));
+        }
+        if (url.pathname === '/api/v2/rules/run' && req.method === 'POST') {
+          if (mode !== 'demo') throw new UserError('社区版延时场景演练仅在模拟模式下启用。',403);
+          lastSnapshot = await adapter.snapshot();
+          const input = await body(req);
+          const target = lastSnapshot.devices.find(d => d.type === 'light' && d.online) || lastSnapshot.devices[0];
+          const delaySec = Math.max(0, Math.min(10, Number(input.delaySec ?? 1)));
+          const ruleId = String(input.ruleId || 'community-delay-demo');
+          const oneTime = Boolean(input.oneTime);
+          const resRun = scheduler.scheduleRule(ruleId, target ? [{
+            id: 'c1', label: `Toggle ${target.name}`, entityId: target.device_key,
+            action: target.state === 'on' ? 'turn_off' : 'turn_on', delaySec,
+            branchIf: typeof input.branchIf === 'string' ? input.branchIf : undefined,
+          }] : [], { oneTime });
+          return json(res,200,{ ...resRun, runs: scheduler.runs.slice(0, 12) });
+        }
+        if (url.pathname === '/api/v2/rules/cancel' && req.method === 'POST') {
+          const input = await body(req);
+          const cancelled = input.runId ? scheduler.cancelRun(String(input.runId)) : scheduler.cancelRule(String(input.ruleId || 'community-delay-demo'));
+          return json(res,200,{ cancelled, runs: scheduler.runs.slice(0, 12) });
+        }
+        if (url.pathname === '/api/v2/compat/audit' && req.method === 'POST') {
+          const snap = await adapter.snapshot();
+          const first = snap.devices[0];
+          const dynamicSample = {
+            regions: [{ id: 'fictional-living', name: first?.room || '模拟客厅' }, { id: 'legacy-attic', name: '旧阁楼' }],
+            cards: [
+              ...(first ? [
+                { id: first.device_key, entityId: first.device_key, name: first.name },
+                { id: 'legacy-collision', entityId: 'legacy-renamed-entity', name: first.name },
+              ] : []),
+            ],
+            pins: [...(first ? [{ cardId: first.device_key }] : []), { cardId: 'missing-pin' }],
+            furnitureCount: 2,
+          };
+          const current = {
+            regions: [{ id: 'fictional-living', name: first?.room || '模拟客厅' }],
+            cards: snap.devices.map(d => ({ id: d.device_key, entityId: d.device_key, name: d.name })),
+            pins: snap.devices.map(d => ({ cardId: d.device_key })),
+            furnitureCount: 0,
+          };
+          return json(res,200, auditLegacyPlanReferences(dynamicSample, current));
+        }
         if (url.pathname === '/api/control' && req.method === 'POST') {
           s.requests = s.requests.filter(t => t > now()-60_000); if (s.requests.length >= 30) throw new UserError('操作有些频繁，请稍等再试。',429); s.requests.push(now());
           const input = await body(req);
@@ -130,6 +207,7 @@ export function createApp({ mode = 'demo', password = '', publicOrigin = null, a
       res.writeHead(200,{ 'Content-Type':MIME[extname(decoded)],'Cache-Control':'no-cache' }); res.end(data);
     } catch(error) { json(res,error instanceof UserError ? error.status : 500,{ error:error instanceof UserError ? error.message : '服务暂时不可用，请检查本机配置。', code:error instanceof UserError ? error.code : 'unavailable' }); }
   });
+  server.on('close', () => scheduler.dispose());
   server.requestTimeout = 15000; server.headersTimeout = 10000;
   return server;
 }
