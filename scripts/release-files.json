@@ -57,8 +57,11 @@
   "server/adapters.mjs",
   "server/app.mjs",
   "server/control-verification.mjs",
+  "server/delay-scheduler.mjs",
+  "server/legacy-compat.mjs",
   "tests/core.test.mjs",
   "tests/http.test.mjs",
   "tests/model-asset.test.mjs",
+  "tests/v2-core.test.mjs",
   "tests/view-motion.test.mjs"
 ]
