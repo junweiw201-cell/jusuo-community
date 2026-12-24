@@ -5,6 +5,8 @@ import { resolve, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { createDemoAdapter, createHAAdapter, validateMap, UserError } from './adapters.mjs';
+import { createDelayScheduler } from './delay-scheduler.mjs';
+import { auditLegacyPlanReferences } from './legacy-compat.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const COOKIE = 'jusuo_ce_session';
@@ -39,6 +41,39 @@ export async function readConfig(env = process.env) {
 export function createApp({ mode = 'demo', password = '', publicOrigin = null, adapter = createDemoAdapter(), now = Date.now } = {}) {
   const sessions = new Map(), attempts = new Map(), inflight = new Map(), outcomes = new Map();
   const salt = randomBytes(16), passwordHash = password ? scryptSync(password, salt, 32) : null;
+  const ALLOWED_ACTIONS = new Set(['turn_on', 'turn_off']);
+
+  function resolveExplicitTarget(snap, deviceKey, action) {
+    if (typeof deviceKey !== 'string' || !/^[a-z][a-z0-9-]{1,47}$/.test(deviceKey)) {
+      throw new UserError('必须显式指定有效的设备 ID（device_key）。', 400, 'invalid_device');
+    }
+    if (!ALLOWED_ACTIONS.has(action)) {
+      throw new UserError('仅支持 turn_on 或 turn_off 动作。', 400, 'invalid_action');
+    }
+    const dev = (snap.devices || []).find((d) => d.device_key === deviceKey);
+    if (!dev) throw new UserError(`目标设备 ${deviceKey} 不存在，拒绝回退到其他设备。`, 404, 'device_not_found');
+    if (!['light', 'climate'].includes(dev.type)) {
+      throw new UserError(`设备类型 ${dev.type} 不支持场景延时开关。`, 400, 'unsupported_type');
+    }
+    if (!dev.online) {
+      throw new UserError(`目标设备「${dev.name}」当前离线，已拒绝执行。`, 409, 'device_offline');
+    }
+    return dev;
+  }
+
+  const scheduler = createDelayScheduler({
+    // Always fetch a fresh snapshot so due-time conditions never evaluate stale state.
+    getState: async (deviceKey) => {
+      const snap = await adapter.snapshot();
+      return (snap.devices || []).find((d) => d.device_key === deviceKey);
+    },
+    // Directly return adapter.control() receipt so non-throwing { ok: false } / { verified: false } fails accurately.
+    executeAction: async (spec) => {
+      if (mode !== 'demo') return { ok: false, error: '社区版延时演练仅允许在模拟模式下执行。' };
+      return await adapter.control(spec.entityId, { action: spec.action });
+    },
+    canRun: () => mode === 'demo',
+  });
   function cleanup() {
     for (const [key, s] of sessions) if (s.expires <= now()) sessions.delete(key);
     for (const [key, s] of attempts) if (s.until <= now()) attempts.delete(key);
@@ -98,6 +133,84 @@ export function createApp({ mode = 'demo', password = '', publicOrigin = null, a
           sessions.delete(s.id); res.setHeader('Set-Cookie',`${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${publicOrigin ? '; Secure' : ''}`); return json(res,200,{ ok:true });
         }
         if (url.pathname === '/api/home' && req.method === 'GET') return json(res,200,{ mode, ...(await adapter.snapshot()) });
+        if (url.pathname === '/api/v2/status' && req.method === 'GET') {
+          return json(res,200,{ mode, delayRuns: scheduler.runs.slice(0, 12), waitingCount: scheduler.runs.filter(r => r.status === 'waiting' || r.status === 'executing').length });
+        }
+        if (url.pathname === '/api/v2/rules/dry-run' && req.method === 'POST') {
+          const snap = await adapter.snapshot();
+          const input = await body(req);
+          const action = input.action || 'turn_off';
+          const target = resolveExplicitTarget(snap, input.device_key, action);
+          const delaySec = Math.max(0, Math.min(10, Number(input.delaySec ?? 0)));
+          const branchIf = typeof input.branchIf === 'string' ? input.branchIf.slice(0, 80) : '';
+          const result = await scheduler.dryRun(String(input.ruleId || 'community-scene'), [{
+            id: 'a1', label: `${action === 'turn_on' ? '开启' : '关闭'} ${target.name}`,
+            entityId: target.device_key, action, delaySec, branchIf,
+          }]);
+          return json(res,200, { ...result, target: { device_key: target.device_key, name: target.name, type: target.type, online: target.online, state: target.state } });
+        }
+        if (url.pathname === '/api/v2/rules/run' && req.method === 'POST') {
+          if (mode !== 'demo') throw new UserError('社区版延时场景演练仅在模拟模式下启用。',403,'demo_only');
+          const snap = await adapter.snapshot();
+          const input = await body(req);
+          const action = input.action || 'turn_off';
+          const target = resolveExplicitTarget(snap, input.device_key, action);
+          const delaySec = Math.max(0, Math.min(10, Number(input.delaySec ?? 1)));
+          const ruleId = String(input.ruleId || `community-rule:${target.device_key}`);
+          const oneTime = Boolean(input.oneTime);
+          const branchIf = typeof input.branchIf === 'string' ? input.branchIf.slice(0, 80) : '';
+          const resRun = await scheduler.scheduleRule(ruleId, [{
+            id: 'a1', label: `${action === 'turn_on' ? '开启' : '关闭'} ${target.name}`,
+            entityId: target.device_key, action, delaySec, branchIf,
+          }], { oneTime });
+          if (!resRun.started) {
+            throw new UserError(
+              resRun.reason === 'already-active' ? '该规则已有等待中或执行中的动作，请稍后再试。'
+                : resRun.reason === 'already-completed' ? '一次性任务已完成，拒绝重复执行。'
+                : '当前环境或规则状态不允许执行。',
+              409,
+              resRun.reason,
+            );
+          }
+          return json(res,200,{ ...resRun, target: { device_key: target.device_key, name: target.name }, runs: scheduler.runs.slice(0, 12) });
+        }
+        if (url.pathname === '/api/v2/rules/cancel' && req.method === 'POST') {
+          const input = await body(req);
+          if (input.runId) {
+            const resCancel = scheduler.cancelRun(String(input.runId));
+            if (resCancel.reason === 'already-executing') {
+              throw new UserError('动作已进入不可取消的执行阶段，请等待回执结果。', 409, 'already-executing');
+            }
+            return json(res,200,{ ...resCancel, cancelled: resCancel.cancelled ? 1 : 0, runs: scheduler.runs.slice(0, 12) });
+          }
+          const resCancel = scheduler.cancelRule(String(input.ruleId || 'community-delay-demo'));
+          if (resCancel.executingCount > 0 && resCancel.cancelledCount === 0) {
+            throw new UserError('动作已进入不可取消的执行阶段，请等待回执结果。', 409, 'already-executing');
+          }
+          return json(res,200,{ cancelled: resCancel.cancelledCount, executing: resCancel.executingCount, runs: scheduler.runs.slice(0, 12) });
+        }
+        if (url.pathname === '/api/v2/compat/audit' && req.method === 'POST') {
+          const snap = await adapter.snapshot();
+          const first = snap.devices[0];
+          const dynamicSample = {
+            regions: [{ id: 'fictional-living', name: first?.room || '模拟客厅' }, { id: 'legacy-attic', name: '旧阁楼' }],
+            cards: [
+              ...(first ? [
+                { id: first.device_key, entityId: first.device_key, name: first.name },
+                { id: 'legacy-collision', entityId: 'legacy-renamed-entity', name: first.name },
+              ] : []),
+            ],
+            pins: [...(first ? [{ cardId: first.device_key }] : []), { cardId: 'missing-pin' }],
+            furnitureCount: 2,
+          };
+          const current = {
+            regions: [{ id: 'fictional-living', name: first?.room || '模拟客厅' }],
+            cards: snap.devices.map(d => ({ id: d.device_key, entityId: d.device_key, name: d.name })),
+            pins: snap.devices.map(d => ({ cardId: d.device_key })),
+            furnitureCount: 0,
+          };
+          return json(res,200, auditLegacyPlanReferences(dynamicSample, current));
+        }
         if (url.pathname === '/api/control' && req.method === 'POST') {
           s.requests = s.requests.filter(t => t > now()-60_000); if (s.requests.length >= 30) throw new UserError('操作有些频繁，请稍等再试。',429); s.requests.push(now());
           const input = await body(req);
@@ -130,6 +243,7 @@ export function createApp({ mode = 'demo', password = '', publicOrigin = null, a
       res.writeHead(200,{ 'Content-Type':MIME[extname(decoded)],'Cache-Control':'no-cache' }); res.end(data);
     } catch(error) { json(res,error instanceof UserError ? error.status : 500,{ error:error instanceof UserError ? error.message : '服务暂时不可用，请检查本机配置。', code:error instanceof UserError ? error.code : 'unavailable' }); }
   });
+  server.on('close', () => scheduler.dispose());
   server.requestTimeout = 15000; server.headersTimeout = 10000;
   return server;
 }
