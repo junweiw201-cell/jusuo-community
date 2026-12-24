@@ -67,11 +67,10 @@ export function createApp({ mode = 'demo', password = '', publicOrigin = null, a
       const snap = await adapter.snapshot();
       return (snap.devices || []).find((d) => d.device_key === deviceKey);
     },
+    // Directly return adapter.control() receipt so non-throwing { ok: false } / { verified: false } fails accurately.
     executeAction: async (spec) => {
-      if (mode !== 'demo') throw new UserError('社区版延时演练仅允许在模拟模式下执行。', 403, 'demo_only');
-      const snap = await adapter.snapshot();
-      resolveExplicitTarget(snap, spec.entityId, spec.action);
-      await adapter.control(spec.entityId, { action: spec.action });
+      if (mode !== 'demo') return { ok: false, error: '社区版延时演练仅允许在模拟模式下执行。' };
+      return await adapter.control(spec.entityId, { action: spec.action });
     },
     canRun: () => mode === 'demo',
   });
@@ -135,7 +134,7 @@ export function createApp({ mode = 'demo', password = '', publicOrigin = null, a
         }
         if (url.pathname === '/api/home' && req.method === 'GET') return json(res,200,{ mode, ...(await adapter.snapshot()) });
         if (url.pathname === '/api/v2/status' && req.method === 'GET') {
-          return json(res,200,{ mode, delayRuns: scheduler.runs.slice(0, 12), waitingCount: scheduler.runs.filter(r => r.status === 'waiting').length });
+          return json(res,200,{ mode, delayRuns: scheduler.runs.slice(0, 12), waitingCount: scheduler.runs.filter(r => r.status === 'waiting' || r.status === 'executing').length });
         }
         if (url.pathname === '/api/v2/rules/dry-run' && req.method === 'POST') {
           const snap = await adapter.snapshot();
@@ -166,7 +165,7 @@ export function createApp({ mode = 'demo', password = '', publicOrigin = null, a
           }], { oneTime });
           if (!resRun.started) {
             throw new UserError(
-              resRun.reason === 'already-waiting' ? '该规则已有等待中的延时动作，请先等待完成或取消。'
+              resRun.reason === 'already-active' ? '该规则已有等待中或执行中的动作，请稍后再试。'
                 : resRun.reason === 'already-completed' ? '一次性任务已完成，拒绝重复执行。'
                 : '当前环境或规则状态不允许执行。',
               409,
@@ -177,8 +176,18 @@ export function createApp({ mode = 'demo', password = '', publicOrigin = null, a
         }
         if (url.pathname === '/api/v2/rules/cancel' && req.method === 'POST') {
           const input = await body(req);
-          const cancelled = input.runId ? scheduler.cancelRun(String(input.runId)) : scheduler.cancelRule(String(input.ruleId || 'community-delay-demo'));
-          return json(res,200,{ cancelled, runs: scheduler.runs.slice(0, 12) });
+          if (input.runId) {
+            const resCancel = scheduler.cancelRun(String(input.runId));
+            if (resCancel.reason === 'already-executing') {
+              throw new UserError('动作已进入不可取消的执行阶段，请等待回执结果。', 409, 'already-executing');
+            }
+            return json(res,200,{ ...resCancel, cancelled: resCancel.cancelled ? 1 : 0, runs: scheduler.runs.slice(0, 12) });
+          }
+          const resCancel = scheduler.cancelRule(String(input.ruleId || 'community-delay-demo'));
+          if (resCancel.executingCount > 0 && resCancel.cancelledCount === 0) {
+            throw new UserError('动作已进入不可取消的执行阶段，请等待回执结果。', 409, 'already-executing');
+          }
+          return json(res,200,{ cancelled: resCancel.cancelledCount, executing: resCancel.executingCount, runs: scheduler.runs.slice(0, 12) });
         }
         if (url.pathname === '/api/v2/compat/audit' && req.method === 'POST') {
           const snap = await adapter.snapshot();

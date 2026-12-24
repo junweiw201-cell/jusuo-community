@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 /**
- * Generic delayed-action scheduler with due-time fresh state evaluation,
- * read-only dry-run fast-forward, failure propagation, duplicate-trigger guard,
- * cancel/pause guards, and one-time execution.
- * Contains no private data, credentials, or device-specific identifiers.
+ * Generic delayed-action scheduler with an airtight async state machine:
+ *   waiting -> (re-check after async getState) -> executing (irreversible commit) -> executed | failed
+ *   waiting -> cancelled | skipped | blocked (terminal; never overwritten)
+ *
+ * Guarantees:
+ * - Cancelling while getState() is awaiting prevents execution and preserves 'cancelled'.
+ * - Cancelling while executeAction() is in-flight is rejected as 'already-executing'.
+ * - Duplicate triggers are blocked while an action for the same rule is 'waiting' or 'executing'.
+ * - Both thrown errors and non-throwing { ok: false } / { verified: false } receipts mark 'failed'.
  */
 
 export function evaluateBranchCondition(expr, stateObj) {
@@ -51,23 +56,91 @@ export function createDelayScheduler({ getState, executeAction, canRun, onUpdate
     if (typeof onUpdate === 'function') onUpdate([...runs], message);
   }
 
-  async function runSingleAction(entry, a) {
+  function isActive(status) {
+    return status === 'waiting' || status === 'executing';
+  }
+
+  function interpretFailure(outcome) {
+    if (outcome && typeof outcome === 'object') {
+      if (outcome.ok === false) return String(outcome.error || 'execution returned ok=false');
+      if (outcome.verified === false) return String(outcome.error || 'execution readback unverified');
+    }
+    return null;
+  }
+
+  async function commitAndExecute(entry, a, finalize) {
+    // Re-check terminal status immediately before crossing the irreversible commit boundary.
+    if (entry.status !== 'waiting' && entry.status !== 'pending') return;
+    entry.status = 'executing';
+    entry.reason = '已进入执行阶段（不可取消）';
+    emit(`Executing action ${a.label}`);
+
     try {
       const outcome = await executeAction(a);
-      if (outcome && typeof outcome === 'object' && outcome.ok === false) {
+      const failure = interpretFailure(outcome);
+      if (failure) {
         entry.status = 'failed';
-        entry.reason = String(outcome.error || 'execution returned failure');
-        emit(`Failed action ${a.label}: ${entry.reason}`);
-        return;
+        entry.reason = failure;
+        emit(`Failed action ${a.label}: ${failure}`);
+      } else {
+        entry.status = 'executed';
+        entry.reason = '';
+        emit(`Executed action ${a.label}`);
       }
-      entry.status = 'executed';
-      entry.reason = '';
-      emit(`Executed action ${a.label}`);
     } catch (error) {
       entry.status = 'failed';
       entry.reason = String(error?.message || error || 'execution failed');
       emit(`Failed action ${a.label}: ${entry.reason}`);
+    } finally {
+      finalize();
     }
+  }
+
+  async function executeWithFreshChecks(entry, a, ruleId, finalize) {
+    if (entry.status !== 'waiting' && entry.status !== 'pending') return;
+    if (!canRun(ruleId)) {
+      entry.status = 'blocked';
+      entry.reason = 'rule paused or mode changed before state read';
+      emit(`Blocked action ${a.label}`);
+      return;
+    }
+
+    let liveState;
+    try {
+      liveState = await getState(a.entityId);
+    } catch (err) {
+      // Never overwrite a terminal 'cancelled' status that happened during async read.
+      if (entry.status !== 'waiting' && entry.status !== 'pending') return;
+      entry.status = 'failed';
+      entry.reason = String(err?.message || 'failed to read target state');
+      emit(`Failed state read for ${a.label}: ${entry.reason}`);
+      return;
+    }
+
+    // CRITICAL POST-AWAIT RE-CHECK: if cancelled or paused while awaiting getState(), DO NOT EXECUTE!
+    if (entry.status !== 'waiting' && entry.status !== 'pending') return;
+    if (!canRun(ruleId)) {
+      entry.status = 'blocked';
+      entry.reason = 'rule paused or mode changed during state read';
+      emit(`Blocked action ${a.label}`);
+      return;
+    }
+    if (!liveState || liveState.online === false) {
+      entry.status = 'failed';
+      entry.reason = 'target device unavailable or offline';
+      emit(`Failed action ${a.label}: ${entry.reason}`);
+      return;
+    }
+    const check = evaluateBranchCondition(a.branchIf, liveState);
+    if (!check.matched) {
+      entry.status = 'skipped';
+      entry.reason = check.reason;
+      emit(`Skipped action ${a.label}: ${check.reason}`);
+      finalize();
+      return;
+    }
+
+    await commitAndExecute(entry, a, finalize);
   }
 
   async function dryRun(ruleId, actions = []) {
@@ -101,15 +174,15 @@ export function createDelayScheduler({ getState, executeAction, canRun, onUpdate
       emit('One-time task already completed; duplicate execution blocked');
       return { started: false, scheduled: 0, reason: 'already-completed' };
     }
-    if (runs.some((r) => r.ruleId === ruleId && r.status === 'waiting')) {
-      emit('Rule already has a pending delayed action; duplicate trigger rejected');
-      return { started: false, scheduled: 0, reason: 'already-waiting' };
+    if (runs.some((r) => r.ruleId === ruleId && isActive(r.status))) {
+      emit('Rule already has an active waiting or executing action; duplicate trigger rejected');
+      return { started: false, scheduled: 0, reason: 'already-active' };
     }
 
     let scheduled = 0;
     const finalize = () => {
       if (!oneTime) return;
-      if (!runs.some((r) => r.ruleId === ruleId && r.status === 'waiting')) {
+      if (!runs.some((r) => r.ruleId === ruleId && isActive(r.status))) {
         const hadSuccess = runs.some((r) => r.ruleId === ruleId && r.status === 'executed');
         if (hadSuccess) {
           completedOneTime.add(ruleId);
@@ -137,61 +210,14 @@ export function createDelayScheduler({ getState, executeAction, canRun, onUpdate
       if (runs.length > 50) runs.pop();
 
       if (delaySec === 0) {
-        let liveState;
-        try {
-          liveState = await getState(a.entityId);
-        } catch (err) {
-          entry.status = 'failed';
-          entry.reason = String(err?.message || 'failed to read target state');
-          emit(`Failed state read for ${a.label}: ${entry.reason}`);
-          continue;
-        }
-        const check = evaluateBranchCondition(a.branchIf, liveState);
-        if (!check.matched) {
-          entry.status = 'skipped';
-          entry.reason = check.reason;
-          emit(`Skipped ${a.label}: ${check.reason}`);
-          continue;
-        }
-        await runSingleAction(entry, a);
+        await executeWithFreshChecks(entry, a, ruleId, finalize);
         continue;
       }
 
       scheduled++;
-      const timer = setTimeout(async () => {
+      const timer = setTimeout(() => {
         timers.delete(runId);
-        if (entry.status !== 'waiting') return;
-        if (!canRun(ruleId)) {
-          entry.status = 'blocked';
-          entry.reason = 'rule paused or mode changed at due time';
-          emit(`Blocked delayed action ${a.label}`);
-          return;
-        }
-        let liveState;
-        try {
-          liveState = await getState(a.entityId);
-        } catch (err) {
-          entry.status = 'failed';
-          entry.reason = String(err?.message || 'failed to read state at due time');
-          emit(`Failed due-time state read for ${a.label}: ${entry.reason}`);
-          return;
-        }
-        if (!liveState || liveState.online === false) {
-          entry.status = 'failed';
-          entry.reason = 'target device unavailable or offline at due time';
-          emit(`Failed delayed action ${a.label}: ${entry.reason}`);
-          return;
-        }
-        const check = evaluateBranchCondition(a.branchIf, liveState);
-        if (!check.matched) {
-          entry.status = 'skipped';
-          entry.reason = check.reason;
-          emit(`Skipped delayed action ${a.label}: ${check.reason}`);
-          finalize();
-          return;
-        }
-        await runSingleAction(entry, a);
-        finalize();
+        void executeWithFreshChecks(entry, a, ruleId, finalize);
       }, delaySec * 1000);
       timers.set(runId, timer);
     }
@@ -201,8 +227,14 @@ export function createDelayScheduler({ getState, executeAction, canRun, onUpdate
   }
 
   function cancelRun(runId) {
-    const entry = runs.find((r) => r.runId === runId && r.status === 'waiting');
-    if (!entry) return false;
+    const entry = runs.find((r) => r.runId === runId);
+    if (!entry) return { cancelled: false, status: 'missing', reason: 'not-found' };
+    if (entry.status === 'executing') {
+      return { cancelled: false, status: 'executing', reason: 'already-executing' };
+    }
+    if (entry.status !== 'waiting') {
+      return { cancelled: false, status: entry.status, reason: 'already-finished' };
+    }
     const timer = timers.get(runId);
     if (timer) {
       clearTimeout(timer);
@@ -211,13 +243,19 @@ export function createDelayScheduler({ getState, executeAction, canRun, onUpdate
     entry.status = 'cancelled';
     entry.reason = 'cancelled';
     emit(`Cancelled delayed action ${entry.label}`);
-    return true;
+    return { cancelled: true, status: 'cancelled', reason: 'ok' };
   }
 
   function cancelRule(ruleId) {
-    const waiting = runs.filter((r) => r.ruleId === ruleId && r.status === 'waiting');
-    for (const r of waiting) cancelRun(r.runId);
-    return waiting.length;
+    const targets = runs.filter((r) => r.ruleId === ruleId && isActive(r.status));
+    let cancelledCount = 0;
+    let executingCount = 0;
+    for (const r of targets) {
+      const res = cancelRun(r.runId);
+      if (res.cancelled) cancelledCount++;
+      else if (res.reason === 'already-executing') executingCount++;
+    }
+    return { cancelledCount, executingCount };
   }
 
   function resetOneTime(ruleId) {
